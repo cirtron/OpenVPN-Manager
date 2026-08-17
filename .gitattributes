@@ -1,0 +1,6 @@
+# The shell script MUST stay LF-only: CRLF breaks the shebang and heredocs
+# on Linux. This overrides any local core.autocrlf setting.
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.md text eol=lf
