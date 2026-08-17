@@ -1,0 +1,14 @@
+# Client configs contain embedded private keys -- never commit them.
+*.ovpn
+
+# PKI material
+*.key
+*.crt
+*.csr
+*.pem
+pki/
+easy-rsa/
+
+# Runtime artefacts
+*.log
+manager.params
