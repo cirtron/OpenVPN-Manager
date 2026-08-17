@@ -301,7 +301,8 @@ write_server_conf() {
 	auth SHA256
 	${cipher_lines}
 
-	status /var/log/openvpn/status.log
+	status /var/log/openvpn/status.log 10
+	status-version 2
 	verb 3
 	EOF
 
@@ -638,21 +639,223 @@ show_users() {
 	fi
 }
 
+# ---------------------------------------------------------------------------
+# Metrics helpers
+# ---------------------------------------------------------------------------
+
+# Seconds -> "3d 4h 12m"
+fmt_duration() {
+	local s="${1:-0}" out=""
+	local d=$(( s / 86400 )) h=$(( (s % 86400) / 3600 )) m=$(( (s % 3600) / 60 ))
+	(( d > 0 )) && out+="${d}d "
+	(( h > 0 )) && out+="${h}h "
+	out+="${m}m"
+	printf '%s' "$out"
+}
+
+human_bytes() {
+	awk -v b="${1:-0}" 'BEGIN {
+		split("B KiB MiB GiB TiB PiB", u, " ")
+		i = 1
+		while (b >= 1024 && i < 6) { b /= 1024; i++ }
+		if (i == 1) printf "%d %s", b, u[i]; else printf "%.2f %s", b, u[i]
+	}'
+}
+
+system_uptime() {
+	if [[ -r /proc/uptime ]]; then
+		fmt_duration "$(awk '{printf "%d", $1}' /proc/uptime)"
+	else
+		uptime -p 2>/dev/null || printf 'n/a'
+	fi
+}
+
+# Sampled over a short interval; a single /proc/stat read only gives the
+# average since boot, which is useless as a "current load" figure.
+cpu_usage() {
+	[[ -r /proc/stat ]] || { printf 'n/a'; return; }
+	local i1 t1 i2 t2
+	read -r i1 t1 < <(awk '/^cpu /{idle=$5+$6; tot=0; for (i=2;i<=NF;i++) tot+=$i; print idle, tot}' /proc/stat)
+	sleep 0.3
+	read -r i2 t2 < <(awk '/^cpu /{idle=$5+$6; tot=0; for (i=2;i<=NF;i++) tot+=$i; print idle, tot}' /proc/stat)
+	awk -v i1="$i1" -v t1="$t1" -v i2="$i2" -v t2="$t2" 'BEGIN {
+		dt = t2 - t1; di = i2 - i1
+		if (dt <= 0) { printf "n/a" } else { printf "%.1f%%", (1 - di / dt) * 100 }
+	}'
+}
+
+mem_summary() {
+	[[ -r /proc/meminfo ]] || { printf 'n/a'; return; }
+	# MemAvailable is absent on kernels older than 3.14 (and on some emulated
+	# /proc); fall back to free+buffers+cached rather than reporting 100% used.
+	awk '
+		/^MemTotal:/     { t = $2 }
+		/^MemAvailable:/ { a = $2 }
+		/^MemFree:/      { f = $2 }
+		/^Buffers:/      { b = $2 }
+		/^Cached:/       { c = $2 }
+		END {
+			if (t == "" || t == 0) { printf "n/a"; exit }
+			if (a == "") a = f + b + c
+			used = t - a
+			if (used < 0) used = 0
+			printf "%.2f / %.2f GiB (%.1f%%)", used/1048576, t/1048576, used*100/t
+		}' /proc/meminfo
+}
+
+swap_summary() {
+	[[ -r /proc/meminfo ]] || { printf 'n/a'; return; }
+	awk '/^SwapTotal:/{t=$2} /^SwapFree:/{f=$2} END {
+		if (t == "" || t == 0) { printf "none"; exit }
+		printf "%.2f / %.2f GiB", (t-f)/1048576, t/1048576
+	}' /proc/meminfo
+}
+
+iface_stat() {  # iface_stat <dev> <rx|tx>
+	local f="/sys/class/net/${1}/statistics/${2}_bytes"
+	[[ -r "$f" ]] && cat "$f" || printf ''
+}
+
+# Days until a certificate expires; prints "n/a" if it cannot be read.
+cert_days_left() {
+	local crt="$1" end epoch now
+	[[ -r "$crt" ]] || { printf 'n/a'; return 1; }
+	end="$(openssl x509 -enddate -noout -in "$crt" 2>/dev/null | cut -d= -f2-)"
+	[[ -n "$end" ]] || { printf 'n/a'; return 1; }
+	epoch="$(date -d "$end" +%s 2>/dev/null)" || { printf 'n/a'; return 1; }
+	now="$(date +%s)"
+	printf '%d' $(( (epoch - now) / 86400 ))
+}
+
+cert_expiry_date() {
+	local crt="$1" end
+	[[ -r "$crt" ]] || { printf '?'; return 1; }
+	end="$(openssl x509 -enddate -noout -in "$crt" 2>/dev/null | cut -d= -f2-)"
+	date -d "$end" '+%Y-%m-%d' 2>/dev/null || printf '?'
+}
+
+# Colour the day count: red under 30, yellow under 90.
+_cert_row() {
+	local label="$1" crt="$2" days colour
+	days="$(cert_days_left "$crt")"
+	if [[ "$days" == "n/a" ]]; then
+		colour="$RED"
+	elif (( days < 30 )); then
+		colour="$RED"
+	elif (( days < 90 )); then
+		colour="$YELLOW"
+	else
+		colour="$GREEN"
+	fi
+	printf '  %-24s %s%-12s%s %s\n' "$label" "$colour" "$days" "$NC" "$(cert_expiry_date "$crt")"
+}
+
+service_uptime() {
+	local t epoch now
+	t="$(systemctl show openvpn@server -p ActiveEnterTimestamp --value 2>/dev/null)"
+	[[ -n "$t" ]] || { printf 'n/a'; return; }
+	epoch="$(date -d "$t" +%s 2>/dev/null)" || { printf 'n/a'; return; }
+	now="$(date +%s)"
+	fmt_duration $(( now - epoch ))
+}
+
+# Handles both status-version 1 (bare "Common Name,..." table) and
+# version 2/3 (CLIENT_LIST-prefixed rows).
+parse_status() {
+	local f="${1:-/var/log/openvpn/status.log}"
+	[[ -f "$f" ]] || { msg "  (no status file yet)"; return; }
+	awk -F, '
+		function human(b,   u, i) {
+			split("B KiB MiB GiB TiB", u, " ")
+			i = 1
+			while (b >= 1024 && i < 5) { b /= 1024; i++ }
+			return sprintf("%.1f %s", b, u[i])
+		}
+		/^OpenVPN CLIENT LIST/ { mode = 1; next }
+		/^ROUTING TABLE/       { mode = 0 }
+		/^GLOBAL STATS/        { mode = 0 }
+		/^HEADER,/             { next }
+		/^CLIENT_LIST,/ {
+			n++
+			printf "  %-18s %-21s %-15s %11s %11s  %s\n", $2, $3, $4, human($6), human($7), $8
+			next
+		}
+		mode == 1 && /^Common Name,/ { mode = 2; next }
+		mode == 2 && NF >= 5 {
+			n++
+			printf "  %-18s %-21s %-15s %11s %11s  %s\n", $1, $2, "-", human($3), human($4), $5
+		}
+		END { if (n == 0) print "  (no clients connected)" }
+	' "$f"
+}
+
+connection_header() {
+	printf '  %-18s %-21s %-15s %11s %11s  %s\n' \
+		"COMMON NAME" "REAL ADDRESS" "VPN IP" "RECEIVED" "SENT" "SINCE"
+}
+
+# ---------------------------------------------------------------------------
+# Status dashboard
+# ---------------------------------------------------------------------------
+
 show_status() {
 	require_installed || return 1
 	load_params
+
+	local svc cores rx tx
+	svc="$(systemctl is-active openvpn@server 2>/dev/null || echo unknown)"
+	cores="$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo '?')"
+
 	msg ""
-	msg "${BOLD}Server${NC}"
-	msg "  Endpoint : ${ENDPOINT:-?}:${PORT:-?}/${PROTOCOL:-?}"
-	msg "  Interface: ${NIC:-?}"
-	msg "  Subnet   : 10.8.0.0/24"
-	msg "  Service  : $(systemctl is-active openvpn@server 2>/dev/null || echo unknown)"
-	msg ""
-	if [[ -f /var/log/openvpn/status.log ]]; then
-		msg "${BOLD}Connected clients${NC}"
-		awk -F, '/^CLIENT_LIST/ {printf "  %-20s %-18s %s\n", $2, $3, $8}' /var/log/openvpn/status.log 2>/dev/null \
-			|| sed -n '/^Common Name/,/^ROUTING/p' /var/log/openvpn/status.log
+	msg "${BOLD}── Server ──────────────────────────────────────────────────${NC}"
+	printf '  %-14s %s\n' "Endpoint"   "${ENDPOINT:-?}:${PORT:-?}/${PROTOCOL:-?}"
+	printf '  %-14s %s\n' "Interface"  "${NIC:-?}"
+	printf '  %-14s %s\n' "VPN subnet" "10.8.0.0/24"
+	printf '  %-14s %s\n' "OpenVPN"    "$(openvpn --version 2>/dev/null | awk 'NR==1{print $2}')"
+	if [[ "$svc" == "active" ]]; then
+		printf '  %-14s %s%s%s  (up %s)\n' "Service" "$GREEN" "$svc" "$NC" "$(service_uptime)"
+	else
+		printf '  %-14s %s%s%s\n' "Service" "$RED" "$svc" "$NC"
 	fi
+
+	msg ""
+	msg "${BOLD}── System ──────────────────────────────────────────────────${NC}"
+	printf '  %-14s %s\n' "Uptime" "$(system_uptime)"
+	printf '  %-14s %s  (%s cores)\n' "Load avg" "$(awk '{print $1", "$2", "$3}' /proc/loadavg 2>/dev/null || echo 'n/a')" "$cores"
+	printf '  %-14s %s\n' "CPU" "$(cpu_usage)"
+	printf '  %-14s %s\n' "Memory" "$(mem_summary)"
+	printf '  %-14s %s\n' "Swap" "$(swap_summary)"
+	printf '  %-14s %s\n' "Disk /" "$(df -h / 2>/dev/null | awk 'NR==2{print $3" / "$2" ("$5" used)"}')"
+
+	msg ""
+	msg "${BOLD}── Traffic ─────────────────────────────────────────────────${NC}"
+	local dev
+	for dev in tun0 "${NIC:-}"; do
+		[[ -z "$dev" ]] && continue
+		rx="$(iface_stat "$dev" rx)"
+		tx="$(iface_stat "$dev" tx)"
+		if [[ -n "$rx" && -n "$tx" ]]; then
+			printf '  %-14s RX %-14s TX %s\n' "$dev" "$(human_bytes "$rx")" "$(human_bytes "$tx")"
+		else
+			printf '  %-14s %s\n' "$dev" "(interface down)"
+		fi
+	done
+
+	msg ""
+	msg "${BOLD}── PKI ─────────────────────────────────────────────────────${NC}"
+	printf '  %-24s %-12s %s\n' "CERTIFICATE" "DAYS LEFT" "EXPIRES"
+	_cert_row "CA" "${PKI_DIR}/ca.crt"
+	_cert_row "server" "${PKI_DIR}/issued/server.crt"
+	local active revoked
+	active="$(list_valid_clients | grep -c . || true)"
+	revoked="$(awk '/^R/{n++} END{print n+0}' "${PKI_DIR}/index.txt" 2>/dev/null || echo 0)"
+	printf '  %-24s %s active, %s revoked\n' "Clients" "$active" "$revoked"
+
+	msg ""
+	msg "${BOLD}── Connections ─────────────────────────────────────────────${NC}"
+	connection_header
+	parse_status
+	msg ""
 }
 
 regenerate_config() {
@@ -678,6 +881,222 @@ regenerate_config() {
 	fi
 	file="$(generate_ovpn "$name")"
 	info "Rewrote ${file}"
+}
+
+# ---------------------------------------------------------------------------
+# Service and maintenance
+# ---------------------------------------------------------------------------
+
+# Ctrl+C should end the sub-command, not the whole script.
+run_interruptible() {
+	trap ' ' INT
+	"$@"
+	trap - INT
+	return 0
+}
+
+svc_action() {  # svc_action <start|stop|restart>
+	require_installed || return 1
+	info "Running: systemctl $1 openvpn@server"
+	if systemctl "$1" openvpn@server; then
+		sleep 1
+		msg "  State: $(systemctl is-active openvpn@server 2>/dev/null || echo unknown)"
+		info "Done."
+	else
+		err "systemctl $1 failed."
+		journalctl -u openvpn@server -n 15 --no-pager >&2
+		return 1
+	fi
+}
+
+# Edit server.conf behind a backup. There is no offline validator for an
+# OpenVPN config, so the check is: restart and see. On failure, offer to roll
+# back rather than leaving the server down.
+edit_server_config() {
+	require_installed || return 1
+
+	local editor="" e backup
+	if [[ -n "${EDITOR:-}" ]]; then
+		editor="$EDITOR"
+	else
+		for e in nano vim vi; do
+			command -v "$e" >/dev/null 2>&1 && { editor="$e"; break; }
+		done
+	fi
+	[[ -n "$editor" ]] || { err "No editor found. Set \$EDITOR, or install nano/vi."; return 1; }
+
+	backup="${SERVER_CONF}.bak.$(date +%Y%m%d-%H%M%S)"
+	cp "$SERVER_CONF" "$backup" || { err "Could not create a backup; not editing."; return 1; }
+	info "Backup: ${backup}"
+
+	"$editor" "$SERVER_CONF"
+
+	if cmp -s "$SERVER_CONF" "$backup"; then
+		info "No changes made."
+		rm -f "$backup"
+		return 0
+	fi
+
+	info "Applying changes (restarting service)..."
+	if systemctl restart openvpn@server 2>/dev/null; then
+		sleep 1
+		if systemctl is-active --quiet openvpn@server; then
+			info "Service restarted successfully with the new config."
+			return 0
+		fi
+	fi
+
+	err "The service failed to start with the edited config."
+	journalctl -u openvpn@server -n 20 --no-pager >&2
+	msg ""
+	read -r -p "Restore the backup and restart? [Y/n]: " ans
+	if [[ "${ans,,}" != "n" ]]; then
+		cp "$backup" "$SERVER_CONF"
+		if systemctl restart openvpn@server; then
+			info "Restored from ${backup} and restarted."
+		else
+			err "Restore failed. Fix ${SERVER_CONF} by hand."
+		fi
+	else
+		warn "Left the edited config in place. The server is NOT running."
+	fi
+}
+
+show_effective_config() {
+	require_installed || return 1
+	msg ""
+	msg "${BOLD}${SERVER_CONF}${NC} (comments and blank lines stripped)"
+	msg "------------------------------------------------------------"
+	grep -vE '^\s*(#|;|$)' "$SERVER_CONF" | sed 's/^/  /'
+	msg ""
+	local backups
+	backups="$(ls -1t "${SERVER_CONF}".bak.* 2>/dev/null | head -5)"
+	if [[ -n "$backups" ]]; then
+		msg "${BOLD}Recent backups${NC}"
+		printf '%s\n' "$backups" | sed 's/^/  /'
+	fi
+}
+
+view_logs() {
+	msg ""
+	msg "  1) Service log — last 100 lines"
+	msg "  2) Service log — live (Ctrl+C to stop)"
+	msg "  3) Service log — errors only"
+	msg "  4) OpenVPN status file (raw)"
+	msg "  5) PKI / easy-rsa build log"
+	msg "  0) Back"
+	msg ""
+	local c
+	read -r -p "Select: " c
+	case "$c" in
+		1) journalctl -u openvpn@server -n 100 --no-pager ;;
+		2) msg "Following the log — press Ctrl+C to stop."
+		   run_interruptible journalctl -u openvpn@server -f ;;
+		3) journalctl -u openvpn@server -p err -n 50 --no-pager ;;
+		4) if [[ -f /var/log/openvpn/status.log ]]; then
+		       cat /var/log/openvpn/status.log
+		   else
+		       warn "No status file yet — is the service running?"
+		   fi ;;
+		5) if [[ -f "$EASYRSA_LOG" ]]; then
+		       cat "$EASYRSA_LOG"
+		   else
+		       warn "No PKI log found at ${EASYRSA_LOG}."
+		   fi ;;
+		0|"") return 0 ;;
+		*) err "Invalid option." ;;
+	esac
+}
+
+# Auto-refreshing connection table. The status file is rewritten by OpenVPN on
+# the interval given by the `status` directive (10s as configured).
+live_connections() {
+	require_installed || return 1
+	local f=/var/log/openvpn/status.log
+	if [[ ! -f "$f" ]]; then
+		warn "No status file yet — is the service running?"
+		return 1
+	fi
+
+	local stop=0
+	trap 'stop=1' INT
+	while (( stop == 0 )); do
+		clear 2>/dev/null || printf '\033[2J\033[H'
+		msg "${BOLD}Active connections${NC}   refresh 5s · Ctrl+C to stop   $(date '+%Y-%m-%d %H:%M:%S')"
+		msg ""
+		connection_header
+		parse_status "$f"
+		msg ""
+		printf '  tun0  RX %s / TX %s\n' \
+			"$(human_bytes "$(iface_stat tun0 rx)")" "$(human_bytes "$(iface_stat tun0 tx)")"
+		sleep 5
+	done
+	trap - INT
+	msg ""
+}
+
+cert_report() {
+	require_installed || return 1
+	msg ""
+	msg "${BOLD}Certificate expiry${NC}"
+	printf '  %-24s %-12s %s\n' "NAME" "DAYS LEFT" "EXPIRES"
+	msg "  ----------------------------------------------------"
+	_cert_row "CA" "${PKI_DIR}/ca.crt"
+	_cert_row "server" "${PKI_DIR}/issued/server.crt"
+
+	local c
+	while IFS= read -r c; do
+		[[ -n "$c" ]] && _cert_row "$c" "${PKI_DIR}/issued/${c}.crt"
+	done < <(list_valid_clients)
+
+	msg ""
+	if [[ -r "${OPENVPN_DIR}/crl.pem" ]]; then
+		local nu
+		nu="$(openssl crl -nextupdate -noout -in "${OPENVPN_DIR}/crl.pem" 2>/dev/null | cut -d= -f2-)"
+		if [[ -n "$nu" ]]; then
+			local ep now
+			ep="$(date -d "$nu" +%s 2>/dev/null)"
+			now="$(date +%s)"
+			if [[ -n "$ep" ]]; then
+				printf '  %-24s %s days\n' "CRL next update in" "$(( (ep - now) / 86400 ))"
+			fi
+		fi
+	fi
+	msg ""
+	msg "  Renew an expiring client by revoking it (option 3) and adding it again."
+}
+
+service_menu() {
+	while :; do
+		msg ""
+		msg "${BOLD}--- Service & maintenance ---------------------${NC}"
+		msg "  Service : $(systemctl is-active openvpn@server 2>/dev/null || echo unknown)"
+		msg "-----------------------------------------------"
+		msg "  1) Start service"
+		msg "  2) Stop service"
+		msg "  3) Restart service"
+		msg "  4) Edit server config"
+		msg "  5) Show effective server config"
+		msg "  6) View logs"
+		msg "  7) Live connections"
+		msg "  8) Certificate expiry report"
+		msg "  0) Back to main menu"
+		msg "-----------------------------------------------"
+		local c
+		read -r -p "Select: " c
+		case "$c" in
+			1) svc_action start; pause ;;
+			2) svc_action stop; pause ;;
+			3) svc_action restart; pause ;;
+			4) edit_server_config; pause ;;
+			5) show_effective_config; pause ;;
+			6) view_logs; pause ;;
+			7) live_connections ;;
+			8) cert_report; pause ;;
+			0|"") return 0 ;;
+			*) err "Invalid option."; sleep 1 ;;
+		esac
+	done
 }
 
 # ---------------------------------------------------------------------------
@@ -741,17 +1160,34 @@ show_menu() {
 	msg "${BOLD}==============================================${NC}"
 	msg " Host  : $(hostname)   OS: ${OS_ID} ${OS_VERSION}"
 	msg " Status: ${state}"
+	if is_installed; then
+		msg " Load  : $(awk '{print $1}' /proc/loadavg 2>/dev/null || echo '?')   Up: $(system_uptime)   Clients online: $(count_online)"
+	fi
 	msg "----------------------------------------------"
 	msg "  1) Install OpenVPN server"
 	msg "  2) Add a user"
 	msg "  3) Revoke a user"
 	msg "  4) List users"
 	msg "  5) Regenerate a user's .ovpn file"
-	msg "  6) Server status / connected clients"
-	msg "  7) Restart the OpenVPN service"
+	msg "  6) Status dashboard"
+	msg "  7) Service & maintenance  >"
 	msg "  8) Uninstall OpenVPN"
 	msg "  0) Exit"
 	msg "----------------------------------------------"
+}
+
+count_online() {
+	local f=/var/log/openvpn/status.log
+	[[ -f "$f" ]] || { printf '0'; return; }
+	awk -F, '
+		/^HEADER,/ { next }
+		/^CLIENT_LIST,/ { n++; next }
+		/^OpenVPN CLIENT LIST/ { mode = 1; next }
+		/^ROUTING TABLE/ { mode = 0 }
+		mode == 1 && /^Common Name,/ { mode = 2; next }
+		mode == 2 && NF >= 5 { n++ }
+		END { print n+0 }
+	' "$f"
 }
 
 main() {
@@ -769,7 +1205,7 @@ main() {
 			4) show_users; pause ;;
 			5) regenerate_config; pause ;;
 			6) show_status; pause ;;
-			7) systemctl restart openvpn@server && info "Restarted." || err "Restart failed."; pause ;;
+			7) if require_installed; then service_menu; else pause; fi ;;
 			8) do_uninstall; pause ;;
 			0) msg "Bye."; exit 0 ;;
 			*) err "Invalid option." ; sleep 1 ;;

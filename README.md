@@ -62,10 +62,37 @@ Choose **1** to install. You will be asked for:
 | 3 | Revoke a user | Revokes the certificate, regenerates the CRL, and restarts the service so it takes effect immediately. |
 | 4 | List users | Shows active clients and, separately, revoked ones. |
 | 5 | Regenerate a `.ovpn` | Rebuilds the config file for an existing client. |
-| 6 | Server status | Service state, endpoint, and currently connected clients. |
-| 7 | Restart the service | `systemctl restart openvpn@server`. |
+| 6 | Status dashboard | Server, system, traffic, PKI and connection overview. See below. |
+| 7 | Service & maintenance | Submenu: start/stop/restart, edit config, logs, live connections, cert report. |
 | 8 | Uninstall | Removes the server, PKI, and all certificates. |
 | 0 | Exit | Quit. |
+
+### Status dashboard (option 6)
+
+| Section | Shows |
+| --- | --- |
+| Server | Endpoint, interface, VPN subnet, OpenVPN version, service state and how long it has been up |
+| System | Host uptime, load average with core count, sampled CPU usage, memory, swap, disk usage of `/` |
+| Traffic | RX/TX byte counters for `tun0` and the public interface, human-readable |
+| PKI | Days remaining on the CA and server certificates (green ≥ 90, yellow < 90, red < 30), plus active and revoked client counts |
+| Connections | Common name, real address, VPN IP, bytes received/sent, connected since |
+
+CPU is sampled over a short interval rather than read once, because a single
+`/proc/stat` read only yields the average since boot.
+
+### Service & maintenance (option 7)
+
+| # | Action | Notes |
+| --- | --- | --- |
+| 1–3 | Start / stop / restart | Reports the resulting state; dumps the journal on failure. |
+| 4 | Edit server config | Backs up first, opens `$EDITOR` (or nano/vim/vi), then restarts. **If the server fails to start, it offers to roll back to the backup.** |
+| 5 | Show effective config | `server.conf` with comments stripped, plus recent backups. |
+| 6 | View logs | Last 100 lines, live follow, errors only, raw status file, or the PKI build log. |
+| 7 | Live connections | Auto-refreshing table every 5s. Ctrl+C returns to the menu instead of killing the script. |
+| 8 | Certificate expiry report | Every certificate — CA, server, each client — with days remaining and CRL next-update. |
+
+There is no offline validator for an OpenVPN config, so option 4 verifies by
+restarting and checking the result. That is why it takes a backup first.
 
 ## File Locations
 
