@@ -17,6 +17,7 @@ PARAMS_FILE="${OPENVPN_DIR}/manager.params"
 IPT_SERVICE="/etc/systemd/system/openvpn-iptables.service"
 EASYRSA_VERSION="3.1.7"
 EASYRSA_LOG="/var/log/openvpn-manager-easyrsa.log"
+STATUS_FILE="/var/log/openvpn/status.log"
 
 RED=$'\033[0;31m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[0;33m'; BOLD=$'\033[1m'; NC=$'\033[0m'
 
@@ -301,7 +302,7 @@ write_server_conf() {
 	auth SHA256
 	${cipher_lines}
 
-	status /var/log/openvpn/status.log 10
+	status ${STATUS_FILE} 10
 	status-version 2
 	verb 3
 	EOF
@@ -711,6 +712,14 @@ swap_summary() {
 	}' /proc/meminfo
 }
 
+# df blocks indefinitely on a hung network mount (NFS/CIFS), which would freeze
+# the whole dashboard. Cap it and degrade to n/a rather than hanging the menu.
+disk_usage() {
+	local out
+	out="$(timeout 3 df -h / 2>/dev/null | awk 'NR==2{print $3"/"$2" ("$5")"}')"
+	printf '%s' "${out:-n/a}"
+}
+
 iface_stat() {  # iface_stat <dev> <rx|tx>
 	local f="/sys/class/net/${1}/statistics/${2}_bytes"
 	[[ -r "$f" ]] && cat "$f" || printf ''
@@ -762,7 +771,7 @@ service_uptime() {
 # Handles both status-version 1 (bare "Common Name,..." table) and
 # version 2/3 (CLIENT_LIST-prefixed rows).
 parse_status() {
-	local f="${1:-/var/log/openvpn/status.log}"
+	local f="${1:-$STATUS_FILE}"
 	[[ -f "$f" ]] || { msg "  (no status file yet)"; return; }
 	awk -F, '
 		function human(b,   u, i) {
@@ -825,7 +834,7 @@ show_status() {
 	printf '  %-14s %s\n' "CPU" "$(cpu_usage)"
 	printf '  %-14s %s\n' "Memory" "$(mem_summary)"
 	printf '  %-14s %s\n' "Swap" "$(swap_summary)"
-	printf '  %-14s %s\n' "Disk /" "$(df -h / 2>/dev/null | awk 'NR==2{print $3" / "$2" ("$5" used)"}')"
+	printf '  %-14s %s\n' "Disk /" "$(disk_usage)"
 
 	msg ""
 	msg "${BOLD}── Traffic ─────────────────────────────────────────────────${NC}"
@@ -993,8 +1002,8 @@ view_logs() {
 		2) msg "Following the log — press Ctrl+C to stop."
 		   run_interruptible journalctl -u openvpn@server -f ;;
 		3) journalctl -u openvpn@server -p err -n 50 --no-pager ;;
-		4) if [[ -f /var/log/openvpn/status.log ]]; then
-		       cat /var/log/openvpn/status.log
+		4) if [[ -f "$STATUS_FILE" ]]; then
+		       cat "$STATUS_FILE"
 		   else
 		       warn "No status file yet — is the service running?"
 		   fi ;;
@@ -1012,7 +1021,7 @@ view_logs() {
 # the interval given by the `status` directive (10s as configured).
 live_connections() {
 	require_installed || return 1
-	local f=/var/log/openvpn/status.log
+	local f="$STATUS_FILE"
 	if [[ ! -f "$f" ]]; then
 		warn "No status file yet — is the service running?"
 		return 1
@@ -1146,38 +1155,23 @@ do_uninstall() {
 # Menu
 # ---------------------------------------------------------------------------
 
-show_menu() {
-	local state
-	if is_installed; then
-		state="${GREEN}installed${NC} ($(systemctl is-active openvpn@server 2>/dev/null || echo inactive))"
-	else
-		state="${YELLOW}not installed${NC}"
-	fi
+RULE="----------------------------------------------------------------------------"
 
-	msg ""
-	msg "${BOLD}==============================================${NC}"
-	msg "${BOLD}        OpenVPN Server Manager${NC}"
-	msg "${BOLD}==============================================${NC}"
-	msg " Host  : $(hostname)   OS: ${OS_ID} ${OS_VERSION}"
-	msg " Status: ${state}"
-	if is_installed; then
-		msg " Load  : $(awk '{print $1}' /proc/loadavg 2>/dev/null || echo '?')   Up: $(system_uptime)   Clients online: $(count_online)"
-	fi
-	msg "----------------------------------------------"
-	msg "  1) Install OpenVPN server"
-	msg "  2) Add a user"
-	msg "  3) Revoke a user"
-	msg "  4) List users"
-	msg "  5) Regenerate a user's .ovpn file"
-	msg "  6) Status dashboard"
-	msg "  7) Service & maintenance  >"
-	msg "  8) Uninstall OpenVPN"
-	msg "  0) Exit"
-	msg "----------------------------------------------"
+# printf pads by byte count, so any ANSI colour inside a value throws the
+# column alignment off. Pad the plain text first, then wrap it in colour.
+_cell() {  # _cell <text> <width> [colour]
+	local t="$1" w="$2" c="${3:-}" pad
+	pad=$(( w - ${#t} ))
+	(( pad < 0 )) && pad=0
+	printf '%s%s%s%*s' "$c" "$t" "${c:+$NC}" "$pad" ""
+}
+
+_drow() {  # _drow <label> <cell1> <label2> <cell2>
+	printf '  %-9s %s %-9s %s\n' "$1" "$2" "$3" "$4"
 }
 
 count_online() {
-	local f=/var/log/openvpn/status.log
+	local f="$STATUS_FILE"
 	[[ -f "$f" ]] || { printf '0'; return; }
 	awk -F, '
 		/^HEADER,/ { next }
@@ -1190,6 +1184,114 @@ count_online() {
 	' "$f"
 }
 
+# Condensed client table for the menu screen; the full one lives in option 6.
+parse_status_brief() {
+	local f="${1:-$STATUS_FILE}" limit="${2:-4}"
+	[[ -f "$f" ]] || { msg "   (no status file yet)"; return; }
+	awk -F, -v lim="$limit" '
+		function human(b,   u, i) {
+			split("B KiB MiB GiB TiB", u, " ")
+			i = 1
+			while (b >= 1024 && i < 5) { b /= 1024; i++ }
+			return sprintf("%.1f %s", b, u[i])
+		}
+		function row(cn, ra, vip, rx, tx) {
+			printf "   %-16s %-21s %-11s %9s / %s\n", cn, ra, vip, rx, tx
+		}
+		/^HEADER,/ { next }
+		/^CLIENT_LIST,/ { n++; if (n <= lim) row($2, $3, $4, human($6), human($7)); next }
+		/^OpenVPN CLIENT LIST/ { mode = 1; next }
+		/^ROUTING TABLE/ { mode = 0 }
+		mode == 1 && /^Common Name,/ { mode = 2; next }
+		mode == 2 && NF >= 5 { n++; if (n <= lim) row($1, $2, "-", human($3), human($4)) }
+		END {
+			if (n == 0) print "   (none connected)"
+			else if (n > lim) printf "   ... and %d more\n", n - lim
+		}
+	' "$f"
+}
+
+# The dashboard rendered inline above the menu. Laid out in two columns, and
+# the client list is capped, to keep the whole screen near 25 lines so the
+# menu stays visible without scrolling on a normal terminal.
+render_dashboard() {
+	load_params
+
+	local svc svc_col svc_txt ca_d srv_d ca_col srv_col active revoked
+	svc="$(systemctl is-active openvpn@server 2>/dev/null || echo unknown)"
+	if [[ "$svc" == "active" ]]; then
+		svc_col="$GREEN"; svc_txt="active (up $(service_uptime))"
+	else
+		svc_col="$RED";   svc_txt="$svc"
+	fi
+
+	ca_d="$(cert_days_left "${PKI_DIR}/ca.crt")"
+	srv_d="$(cert_days_left "${PKI_DIR}/issued/server.crt")"
+	ca_col="$GREEN";  [[ "$ca_d"  == "n/a" ]] && ca_col="$RED";  [[ "$ca_d"  =~ ^[0-9]+$ ]] && (( ca_d  < 90 )) && ca_col="$YELLOW"
+	[[ "$ca_d"  =~ ^[0-9]+$ ]] && (( ca_d  < 30 )) && ca_col="$RED"
+	srv_col="$GREEN"; [[ "$srv_d" == "n/a" ]] && srv_col="$RED"; [[ "$srv_d" =~ ^[0-9]+$ ]] && (( srv_d < 90 )) && srv_col="$YELLOW"
+	[[ "$srv_d" =~ ^[0-9]+$ ]] && (( srv_d < 30 )) && srv_col="$RED"
+
+	active="$(list_valid_clients | grep -c . || true)"
+	revoked="$(awk '/^R/{n++} END{print n+0}' "${PKI_DIR}/index.txt" 2>/dev/null || echo 0)"
+
+	_drow "Endpoint"  "$(_cell "${ENDPOINT:-?}:${PORT:-?}/${PROTOCOL:-?}" 26)" \
+	      "Service"   "$(_cell "$svc_txt" 24 "$svc_col")"
+	_drow "Interface" "$(_cell "${NIC:-?}  (10.8.0.0/24)" 26)" \
+	      "Host up"   "$(_cell "$(system_uptime)" 24)"
+	_drow "Load"      "$(_cell "$(awk '{print $1", "$2", "$3}' /proc/loadavg 2>/dev/null || echo 'n/a') ($(nproc 2>/dev/null || echo '?')c)" 26)" \
+	      "CPU"       "$(_cell "$(cpu_usage)" 24)"
+	_drow "Memory"    "$(_cell "$(mem_summary)" 26)" \
+	      "Disk /"    "$(_cell "$(disk_usage)" 24)"
+
+	local dev rx tx
+	local -a pair=()
+	for dev in tun0 "${NIC:-}"; do
+		[[ -z "$dev" ]] && continue
+		rx="$(iface_stat "$dev" rx)"; tx="$(iface_stat "$dev" tx)"
+		if [[ -n "$rx" && -n "$tx" ]]; then
+			pair+=("$dev" "RX $(human_bytes "$rx") / TX $(human_bytes "$tx")")
+		else
+			pair+=("$dev" "(down)")
+		fi
+	done
+	_drow "${pair[0]:-tun0}" "$(_cell "${pair[1]:-n/a}" 26)" \
+	      "${pair[2]:-}"     "$(_cell "${pair[3]:-}" 24)"
+
+	_drow "CA cert"   "$(_cell "${ca_d} days" 26 "$ca_col")" \
+	      "Srv cert"  "$(_cell "${srv_d} days" 24 "$srv_col")"
+	_drow "Clients"   "$(_cell "${active} active / ${revoked} revoked" 26)" \
+	      "Online"    "$(_cell "$(count_online)" 24)"
+}
+
+show_menu() {
+	clear 2>/dev/null || printf '\033[2J\033[H'
+
+	msg "${BOLD}============================================================================"
+	msg "                           OpenVPN Server Manager"
+	msg "============================================================================${NC}"
+	printf ' %-34s %-24s %s\n' "Host: $(hostname)" "OS: ${OS_ID} ${OS_VERSION}" "$(date '+%Y-%m-%d %H:%M:%S')"
+	msg "$RULE"
+
+	if is_installed; then
+		render_dashboard
+		msg "$RULE"
+		msg " ${BOLD}Connected${NC}"
+		parse_status_brief "$STATUS_FILE" 4
+	else
+		msg "  ${YELLOW}OpenVPN is not installed on this host yet.${NC}"
+		msg "  Choose option 1 to install it."
+	fi
+
+	msg "$RULE"
+	printf '  1) Install server      5) Regenerate .ovpn\n'
+	printf '  2) Add user            6) Full status report\n'
+	printf '  3) Revoke user         7) Service & maintenance >\n'
+	printf '  4) List users          8) Uninstall\n'
+	printf '  r) Refresh             0) Exit\n'
+	msg "$RULE"
+}
+
 main() {
 	check_root
 	check_tun
@@ -1197,7 +1299,7 @@ main() {
 
 	while :; do
 		show_menu
-		read -r -p "Select an option: " choice
+		read -r -p "Select an option (r = refresh): " choice
 		case "$choice" in
 			1) do_install; pause ;;
 			2) add_user; pause ;;
@@ -1207,7 +1309,8 @@ main() {
 			6) show_status; pause ;;
 			7) if require_installed; then service_menu; else pause; fi ;;
 			8) do_uninstall; pause ;;
-			0) msg "Bye."; exit 0 ;;
+			r|R|"") ;;   # redraw; Enter alone refreshes too
+			0|q|Q) msg "Bye."; exit 0 ;;
 			*) err "Invalid option." ; sleep 1 ;;
 		esac
 	done

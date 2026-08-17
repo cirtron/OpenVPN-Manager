@@ -62,12 +62,53 @@ Choose **1** to install. You will be asked for:
 | 3 | Revoke a user | Revokes the certificate, regenerates the CRL, and restarts the service so it takes effect immediately. |
 | 4 | List users | Shows active clients and, separately, revoked ones. |
 | 5 | Regenerate a `.ovpn` | Rebuilds the config file for an existing client. |
-| 6 | Status dashboard | Server, system, traffic, PKI and connection overview. See below. |
+| 6 | Full status report | The long-form status, including a per-client certificate table. |
 | 7 | Service & maintenance | Submenu: start/stop/restart, edit config, logs, live connections, cert report. |
 | 8 | Uninstall | Removes the server, PKI, and all certificates. |
-| 0 | Exit | Quit. |
+| r | Refresh | Redraw the screen with current figures. Pressing Enter alone does the same. |
+| 0 | Exit | Quit (`q` also works). |
 
-### Status dashboard (option 6)
+### The menu screen
+
+The live status is rendered directly above the menu, so the figures are in
+front of you without navigating anywhere:
+
+```
+============================================================================
+                           OpenVPN Server Manager
+============================================================================
+ Host: vpn-prod-01                  OS: debian 12            2026-08-17 19:37:20
+----------------------------------------------------------------------------
+  Endpoint  vpn.example.com:1194/udp   Service   active (up 3d 0m)
+  Interface eth0  (10.8.0.0/24)        Host up   11h 3m
+  Load      0.40, 0.99, 1.15 (4c)      CPU       8.1%
+  Memory    1.61 / 3.76 GiB (46.0%)    Disk /    12G/40G (33%)
+  tun0      RX 1.20 GiB / TX 3.50 GiB  eth0      RX 88.00 GiB / TX 45.00 GiB
+  CA cert   3600 days                  Srv cert  20 days
+  Clients   2 active / 1 revoked       Online    6
+----------------------------------------------------------------------------
+ Connected
+   user1            203.0.113.1:51820     10.8.0.1      1.0 MiB / 5.0 MiB
+   user2            203.0.113.2:51820     10.8.0.2      1.0 MiB / 5.0 MiB
+   ... and 4 more
+----------------------------------------------------------------------------
+  1) Install server      5) Regenerate .ovpn
+  2) Add user            6) Full status report
+  3) Revoke user         7) Service & maintenance >
+  4) List users          8) Uninstall
+  r) Refresh             0) Exit
+----------------------------------------------------------------------------
+```
+
+Certificate day counts are colour-coded — green at 90 days or more, yellow
+below 90, red below 30 — so an expiring server certificate is visible every
+time you open the menu. The client list is capped at four rows with an
+"... and N more" summary; option 6 shows the complete list.
+
+Before installation the dashboard is replaced by a short notice, so the
+screen stays useful on a fresh host.
+
+### Full status report (option 6)
 
 | Section | Shows |
 | --- | --- |
