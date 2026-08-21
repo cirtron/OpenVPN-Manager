@@ -250,24 +250,11 @@ build_pki() {
 # Server configuration
 # ---------------------------------------------------------------------------
 
-openvpn_supports_data_ciphers() {
-	local v
-	v="$(openvpn --version 2>/dev/null | awk 'NR==1{print $2}')"
-	[[ -z "$v" ]] && return 1
-	local major="${v%%.*}" rest="${v#*.}" minor="${rest%%.*}"
-	[[ "$major" -gt 2 ]] && return 0
-	[[ "$major" -eq 2 && "$minor" -ge 5 ]] && return 0
-	return 1
-}
-
 write_server_conf() {
-	local cipher_lines
-	if openvpn_supports_data_ciphers; then
-		cipher_lines=$'data-ciphers AES-256-GCM:AES-128-GCM\ndata-ciphers-fallback AES-256-GCM'
-	else
-		cipher_lines=$'cipher AES-256-GCM\nncp-ciphers AES-256-GCM:AES-128-GCM'
-	fi
-
+	# data-ciphers-fallback exists only for pre-2.4 (--enable-small) peers that
+	# predate GCM support entirely, so a GCM fallback could never actually be
+	# negotiated by them; omitting it just lets OpenVPN 2.6+'s fail-closed
+	# default apply instead of asserting a capability those peers don't have.
 	mkdir -p "${OPENVPN_DIR}/ccd" /var/log/openvpn
 
 	cat > "$SERVER_CONF" <<-EOF
@@ -300,7 +287,6 @@ write_server_conf() {
 	tls-server
 	tls-version-min 1.2
 	auth SHA256
-	${cipher_lines}
 
 	status ${STATUS_FILE} 10
 	status-version 2
@@ -334,11 +320,9 @@ write_client_template() {
 	verify-x509-name server name
 	auth SHA256
 	auth-nocache
-	cipher AES-256-GCM
 	tls-client
 	tls-version-min 1.2
 	ignore-unknown-option block-outside-dns
-	setenv opt block-outside-dns
 	verb 3
 	EOF
 }
